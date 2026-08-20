@@ -154,15 +154,24 @@ cleanup_legacy_installations() {
 }
 
 configure_sysctl() {
-  print_message "INFO" "Otimizando parâmetros de rede do Kernel (sysctl)..."
+  print_message "INFO" "Otimizando parâmetros de rede do Kernel (sysctl, BBR, buffers de 64MB)..."
   local sysctl_file="/etc/sysctl.d/99-dtproto.conf"
   cat <<'EOF' > "${sysctl_file}"
-net.ipv4.ip_forward=1
-net.core.rmem_max=16777216
-net.core.wmem_max=16777216
+net.ipv4.ip_forward = 1
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.rmem_default = 33554432
+net.core.wmem_default = 33554432
+net.ipv4.tcp_rmem = 4096 87380 33554432
+net.ipv4.tcp_wmem = 4096 65536 33554432
+net.core.netdev_max_backlog = 100000
+net.ipv4.tcp_fastopen = 3
 EOF
+  modprobe tcp_bbr 2>/dev/null || true
   sysctl --system >/dev/null 2>&1 || true
-  print_message "SUCCESS" "Parâmetros sysctl otimizados."
+  print_message "SUCCESS" "Parâmetros sysctl otimizados com sucesso."
 }
 
 setup_config() {
@@ -170,9 +179,9 @@ setup_config() {
   if [[ -f "${CONFIG_FILE}" ]]; then
     local tmp
     tmp=$(mktemp)
-    jq '.server.auth = {"system": true}' "${CONFIG_FILE}" > "${tmp}"
+    jq '.server.auth = {"system": true} | .server.tun.buffer_size = 65536' "${CONFIG_FILE}" > "${tmp}"
     mv "${tmp}" "${CONFIG_FILE}"
-    print_message "SUCCESS" "Configuração de autenticação migrada para PAM."
+    print_message "SUCCESS" "Configuração de autenticação migrada para PAM e buffers otimizados."
     return 0
   fi
 
@@ -187,7 +196,7 @@ setup_config() {
     },
     "tun": {
       "name": "tun0",
-      "buffer_size": 16384
+      "buffer_size": 65536
     }
   },
   "proxy": {
