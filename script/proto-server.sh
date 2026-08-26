@@ -16,6 +16,7 @@ declare -A COLORS=(
 CONFIG_FILE="/etc/proto-server/config.json"
 STATS_FILE="/etc/proto-server/stats.json"
 SERVICE_NAME="proto-server.service"
+GITHUB_REPO="DTunnel0/DTProto-Server-Releases"
 INSTALLER_URL="https://raw.githubusercontent.com/DTunnel0/DTProto-Server-Releases/main/install-server.sh"
 BINARY_PATH="/usr/local/bin/proto-server"
 PAM_SERVICE_FILE="/etc/pam.d/proto-server"
@@ -24,6 +25,8 @@ COL_WIDTH=27
 INPUT_EOF="__DTPROTO_INPUT_EOF__"
 TOKEN_VALIDATION_ATTEMPTS=3
 TOKEN_VALIDATION_RETRY_DELAY=2
+LATEST_VERSION=""
+UPDATE_AVAILABLE=false
 
 print_message() {
     local type="$1"
@@ -179,7 +182,7 @@ check_root() {
 
 check_dependencies() {
   local command_name
-  for command_name in jq systemctl; do
+  for command_name in curl jq systemctl; do
     if command -v "${command_name}" >/dev/null 2>&1; then
       continue
     fi
@@ -311,6 +314,51 @@ get_installed_version() {
   fi
 
   echo "v3.0.0"
+}
+
+version_is_newer() {
+  local candidate="${1#v}"
+  local current="${2#v}"
+  local candidate_major candidate_minor candidate_patch
+  local current_major current_minor current_patch
+
+  if [[ ! "${candidate}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    return 1
+  fi
+  candidate_major=$((10#${BASH_REMATCH[1]}))
+  candidate_minor=$((10#${BASH_REMATCH[2]}))
+  candidate_patch=$((10#${BASH_REMATCH[3]}))
+
+  if [[ ! "${current}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    return 1
+  fi
+  current_major=$((10#${BASH_REMATCH[1]}))
+  current_minor=$((10#${BASH_REMATCH[2]}))
+  current_patch=$((10#${BASH_REMATCH[3]}))
+
+  (( candidate_major > current_major )) ||
+    (( candidate_major == current_major && candidate_minor > current_minor )) ||
+    (( candidate_major == current_major && candidate_minor == current_minor && candidate_patch > current_patch ))
+}
+
+check_for_available_update() {
+  local response latest installed
+
+  LATEST_VERSION=""
+  UPDATE_AVAILABLE=false
+
+  response=$(curl -fsSL \
+    --connect-timeout 2 \
+    --max-time 4 \
+    "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null) || return 0
+  latest=$(jq -r '.tag_name // empty' <<< "${response}" 2>/dev/null) || return 0
+  [[ -n "${latest}" ]] || return 0
+
+  installed=$(get_installed_version)
+  if version_is_newer "${latest}" "${installed}"; then
+    LATEST_VERSION="v${latest#v}"
+    UPDATE_AVAILABLE=true
+  fi
 }
 
 get_online_users() {
@@ -494,6 +542,9 @@ display_main_menu() {
   draw_box_line "Conectados:  ${COLORS[SUCCESS]}${online_users}${COLORS[RESET]}"
   draw_box_line "Stats:       $(shorten_text "${stats_file}")"
   draw_box_line "Portas:      ${COLORS[WARN]}${proxy_ports}${COLORS[RESET]}"
+  if [[ "${UPDATE_AVAILABLE}" == "true" ]]; then
+    draw_box_line "${COLORS[WARN]}Nova versão ${LATEST_VERSION} disponível • opção 06${COLORS[RESET]}"
+  fi
 
   draw_separator
 
@@ -918,6 +969,8 @@ update_server() {
   fi
 
   unlink "${installer}"
+  LATEST_VERSION=""
+  UPDATE_AVAILABLE=false
   print_message "SUCCESS" "Atualização concluída!"
   wait_for_enter
 }
@@ -954,6 +1007,7 @@ main_menu() {
     print_message "WARN" "Entrada encerrada pelo usuário."
     return 0
   fi
+  check_for_available_update
 
   while true; do
     clear_screen
