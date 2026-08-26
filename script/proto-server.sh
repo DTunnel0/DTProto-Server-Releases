@@ -22,6 +22,8 @@ PAM_SERVICE_FILE="/etc/pam.d/proto-server"
 INNER_WIDTH=55
 COL_WIDTH=27
 INPUT_EOF="__DTPROTO_INPUT_EOF__"
+TOKEN_VALIDATION_ATTEMPTS=3
+TOKEN_VALIDATION_RETRY_DELAY=2
 
 print_message() {
     local type="$1"
@@ -407,11 +409,31 @@ validate_token_with_binary() {
   "${BINARY_PATH}" --validate --token "${token}" >/dev/null 2>&1
 }
 
+validate_token_with_retry() {
+  local token="$1"
+  local max_attempts="${2:-${TOKEN_VALIDATION_ATTEMPTS}}"
+  local retry_delay="${3:-${TOKEN_VALIDATION_RETRY_DELAY}}"
+  local attempt
+
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+    if validate_token_with_binary "${token}"; then
+      return 0
+    fi
+
+    if (( attempt < max_attempts )); then
+      print_message "WARN" "Não foi possível validar o token (tentativa ${attempt}/${max_attempts}). Tentando novamente em ${retry_delay}s..."
+      sleep "${retry_delay}"
+    fi
+  done
+
+  return 1
+}
+
 ensure_valid_token() {
   local token
   token=$(get_config_value "server.token")
 
-  if validate_token_with_binary "${token}"; then
+  if [[ -n "${token}" ]] && validate_token_with_retry "${token}"; then
     return 0
   fi
 
@@ -439,7 +461,7 @@ ensure_valid_token() {
     fi
 
     print_message "INFO" "Validando token no servidor..."
-    if validate_token_with_binary "${token}"; then
+    if validate_token_with_retry "${token}"; then
       if ! save_token_to_config "${token}"; then
         print_message "ERROR" "Não foi possível salvar o token."
         continue
@@ -450,7 +472,7 @@ ensure_valid_token() {
       return 0
     fi
 
-    print_message "ERROR" "Token inválido. Por favor, forneça um token válido."
+    print_message "ERROR" "Não foi possível validar o token. Confira o token e a conexão da VPS."
     echo ""
   done
 }
