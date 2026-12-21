@@ -13,9 +13,15 @@ declare -A COLORS=(
     ["RESET"]="\033[0m"
 )
 
-CONFIG_FILE="/etc/proto-server/config.json"
-STATS_FILE="/etc/proto-server/stats.json"
+CONFIG_DIR="/etc/proto-server"
+CONFIG_FILE="${CONFIG_DIR}/config.json"
+STATS_FILE="${CONFIG_DIR}/stats.json"
+DNS_KEY_FILE="${CONFIG_DIR}/dns.key"
+DNS_PUB_FILE="${CONFIG_DIR}/dns.pub"
+DNS_IPTABLES_SCRIPT="${CONFIG_DIR}/dns-iptables.sh"
+DNS_COMMENT_TAG="dtunnel-slowdns"
 SERVICE_NAME="proto-server.service"
+SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}"
 GITHUB_REPO="DTunnel0/DTProto-Server-Releases"
 INSTALLER_URL="https://raw.githubusercontent.com/DTunnel0/DTProto-Server-Releases/main/install-server.sh"
 BINARY_PATH="/usr/local/bin/proto-server"
@@ -526,12 +532,14 @@ ensure_valid_token() {
 }
 
 display_main_menu() {
-  local status version online_users proxy_ports stats_file
+  local status version online_users proxy_ports stats_file dns_summary dns_pubkey
   status=$(get_service_status)
   version=$(get_installed_version)
   online_users=$(get_online_users)
   proxy_ports=$(get_config_value "proxy.listen")
   stats_file=$(get_stats_file_path)
+  dns_summary=$(get_dns_summary)
+  dns_pubkey=""
 
   if [[ -z "${proxy_ports}" ]]; then
     proxy_ports="Nenhuma"
@@ -542,13 +550,20 @@ display_main_menu() {
   draw_box_line "Conectados:  ${COLORS[SUCCESS]}${online_users}${COLORS[RESET]}"
   draw_box_line "Stats:       $(shorten_text "${stats_file}")"
   draw_box_line "Portas:      ${COLORS[WARN]}${proxy_ports}${COLORS[RESET]}"
+  draw_box_line "SlowDNS:     ${dns_summary}"
+  if [[ "$(get_dns_enabled)" == "true" ]]; then
+    dns_pubkey=$(get_dns_pubkey)
+    if [[ -n "${dns_pubkey}" ]]; then
+      draw_box_line "DNS Key:     ${COLORS[INFO]}$(format_short_pubkey "${dns_pubkey}")${COLORS[RESET]}"
+    fi
+  fi
   if [[ "${UPDATE_AVAILABLE}" == "true" ]]; then
     draw_box_line "${COLORS[WARN]}Nova versão ${LATEST_VERSION} disponível • opção 06${COLORS[RESET]}"
   fi
 
   draw_separator
 
-  local opt01 opt02 opt03 opt04 opt05 opt06 opt07 opt08 opt00
+  local opt01 opt02 opt03 opt04 opt05 opt06 opt07 opt08 opt09 opt00
   opt01=$(format_option_str "01" "GERENCIAR SERVIÇO")
   opt02=$(format_option_str "02" "GERENCIAR PORTAS")
   opt03=$(format_option_str "03" "AUTENTICAÇÃO")
@@ -557,13 +572,14 @@ display_main_menu() {
   opt06=$(format_option_str "06" "ATUALIZAR")
   opt07=$(format_option_str "07" "DESINSTALAR")
   opt08=$(format_option_str "08" "STATS")
+  opt09=$(format_option_str "09" "GERENCIAR SLOWDNS")
   opt00=$(format_option_str "00" "SAIR")
 
   draw_two_column_line "${opt01}" "${opt05}"
   draw_two_column_line "${opt02}" "${opt06}"
   draw_two_column_line "${opt03}" "${opt07}"
   draw_two_column_line "${opt04}" "${opt08}"
-  draw_two_column_line "${opt00}"
+  draw_two_column_line "${opt09}" "${opt00}"
 
   draw_footer
 }
@@ -857,6 +873,545 @@ menu_auth() {
   done
 }
 
+get_dns_enabled() {
+  if [[ ! -f "${CONFIG_FILE}" ]]; then
+    echo "false"
+    return
+  fi
+  jq -r '.dns.enabled // false' "${CONFIG_FILE}" 2>/dev/null || echo "false"
+}
+
+get_dns_listen_port() {
+  local default_port="${1:-5300}"
+  if [[ ! -f "${CONFIG_FILE}" ]]; then
+    echo "${default_port}"
+    return
+  fi
+  local raw
+  raw=$(jq -r '.dns.listen // empty | tostring | split(":") | last' "${CONFIG_FILE}" 2>/dev/null || echo "")
+  if valid_port "${raw}"; then
+    echo "$((10#${raw}))"
+    return
+  fi
+  echo "${default_port}"
+}
+
+get_dns_redirect_enabled() {
+  if [[ ! -f "${CONFIG_FILE}" ]]; then
+    echo "true"
+    return
+  fi
+  jq -r 'if .dns.nat_redirect == null then true else .dns.nat_redirect end' "${CONFIG_FILE}" 2>/dev/null || echo "true"
+}
+
+get_dns_ssh_only() {
+  if [[ ! -f "${CONFIG_FILE}" ]]; then
+    echo "true"
+    return
+  fi
+  jq -r 'if .dns.ssh_only == null then true else .dns.ssh_only end' "${CONFIG_FILE}" 2>/dev/null || echo "true"
+}
+
+get_dns_pubkey_path() {
+  local configured
+  configured=$(get_config_value "dns.pubkey_file")
+  echo "${configured:-${DNS_PUB_FILE}}"
+}
+
+get_dns_privkey_path() {
+  local configured
+  configured=$(get_config_value "dns.privkey_file")
+  echo "${configured:-${DNS_KEY_FILE}}"
+}
+
+get_dns_pubkey() {
+  local pub_path priv_path
+  pub_path=$(get_dns_pubkey_path)
+  if [[ -f "${pub_path}" ]]; then
+    trim_input "$(cat "${pub_path}" 2>/dev/null || true)"
+    return
+  fi
+  priv_path=$(get_dns_privkey_path)
+  if [[ -f "${priv_path}" && -x "${BINARY_PATH}" ]]; then
+    trim_input "$("${BINARY_PATH}" --dns-pubkey --dns-privkey-file "${priv_path}" 2>/dev/null || true)"
+    return
+  fi
+  echo ""
+}
+
+format_short_pubkey() {
+  local value="$1"
+  if (( ${#value} <= 24 )); then
+    printf '%s' "${value}"
+    return
+  fi
+  printf '%s...%s' "${value:0:10}" "${value: -10}"
+}
+
+get_dns_summary() {
+  if [[ "$(get_dns_enabled)" != "true" ]]; then
+    echo -e "${COLORS[WARN]}Desativado${COLORS[RESET]}"
+    return
+  fi
+  local domain port redirect indicator
+  domain=$(get_config_value "dns.domain")
+  domain="${domain:-sem-dominio}"
+  port=$(get_dns_listen_port 53)
+  redirect=$(get_dns_redirect_enabled)
+  indicator=":${port}"
+  if [[ "${redirect}" == "true" && "${port}" != "53" ]]; then
+    indicator=":${port} (53->${port})"
+  fi
+  echo -e "${COLORS[SUCCESS]}$(shorten_text "${domain} ${indicator}" 40)${COLORS[RESET]}"
+}
+
+write_dns_iptables_script() {
+  mkdir -p "$(dirname -- "${DNS_IPTABLES_SCRIPT}")"
+  cat <<'EOF' > "${DNS_IPTABLES_SCRIPT}"
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+CONFIG_FILE="${CONFIG_FILE:-/etc/proto-server/config.json}"
+COMMENT_TAG="dtunnel-slowdns"
+
+clear_rules_with() {
+  local bin="$1"
+  command -v "${bin}" >/dev/null 2>&1 || return 0
+  local numbers
+  numbers=$("${bin}" -t nat -L PREROUTING --line-numbers -n 2>/dev/null | awk -v tag="${COMMENT_TAG}" 'index($0, tag) > 0 { print $1 }' | sort -rn || true)
+  local num
+  while IFS= read -r num; do
+    [[ -n "${num}" ]] || continue
+    "${bin}" -t nat -D PREROUTING "${num}" 2>/dev/null || true
+  done <<< "${numbers}"
+}
+
+clear_rules() {
+  clear_rules_with iptables
+  clear_rules_with ip6tables
+}
+
+sync_rules() {
+  clear_rules
+  [[ -f "${CONFIG_FILE}" ]] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  command -v iptables >/dev/null 2>&1 || return 0
+
+  local enabled redirect raw_port port
+  enabled=$(jq -r '.dns.enabled // false' "${CONFIG_FILE}" 2>/dev/null || echo "false")
+  [[ "${enabled}" == "true" ]] || return 0
+
+  redirect=$(jq -r 'if .dns.nat_redirect == null then true else .dns.nat_redirect end' "${CONFIG_FILE}" 2>/dev/null || echo "true")
+  [[ "${redirect}" == "true" ]] || return 0
+
+  raw_port=$(jq -r '.dns.listen // ":53" | tostring | split(":") | last' "${CONFIG_FILE}" 2>/dev/null || echo "53")
+  [[ "${raw_port}" =~ ^[0-9]+$ ]] || return 0
+  (( ${#raw_port} <= 5 )) || return 0
+  port=$((10#${raw_port}))
+  (( port >= 1 && port <= 65535 && port != 53 )) || return 0
+
+  iptables -t nat -A PREROUTING -p udp --dport 53 -m comment --comment "${COMMENT_TAG}" -j REDIRECT --to-ports "${port}"
+
+  if command -v ip6tables >/dev/null 2>&1 && ip6tables -t nat -L PREROUTING >/dev/null 2>&1; then
+    ip6tables -t nat -A PREROUTING -p udp --dport 53 -m comment --comment "${COMMENT_TAG}" -j REDIRECT --to-ports "${port}" 2>/dev/null || true
+  fi
+}
+
+case "${1:-}" in
+  sync) sync_rules ;;
+  clear) clear_rules ;;
+  *)
+    echo "Usage: $0 {sync|clear}" >&2
+    exit 1
+    ;;
+esac
+EOF
+  chmod 0755 "${DNS_IPTABLES_SCRIPT}"
+}
+
+ensure_service_dns_hooks() {
+  [[ -f "${SERVICE_FILE}" ]] || return 0
+
+  local pre_line="ExecStartPre=${DNS_IPTABLES_SCRIPT} sync"
+  local post_line="ExecStopPost=${DNS_IPTABLES_SCRIPT} clear"
+  local has_pre=false
+  local has_post=false
+
+  if grep -Fq -- "${pre_line}" "${SERVICE_FILE}"; then
+    has_pre=true
+  fi
+  if grep -Fq -- "${post_line}" "${SERVICE_FILE}"; then
+    has_post=true
+  fi
+  if [[ "${has_pre}" == "true" && "${has_post}" == "true" ]]; then
+    return 0
+  fi
+
+  local tmp
+  tmp=$(mktemp "${SERVICE_FILE}.tmp.XXXXXX")
+  awk -v pre="${pre_line}" -v post="${post_line}" -v has_pre="${has_pre}" -v has_post="${has_post}" '
+    /^ExecStart=/ {
+      if (has_pre != "true") {
+        print pre
+        has_pre = "true"
+      }
+      print $0
+      if (has_post != "true") {
+        print post
+        has_post = "true"
+      }
+      next
+    }
+    { print $0 }
+  ' "${SERVICE_FILE}" > "${tmp}"
+  chmod 0644 "${tmp}"
+  mv "${tmp}" "${SERVICE_FILE}"
+  systemctl daemon-reload 2>/dev/null || true
+}
+
+sync_dns_runtime_helpers() {
+  write_dns_iptables_script
+  ensure_service_dns_hooks
+}
+
+ensure_dns_keypair() {
+  local force_regen="${1:-false}"
+  if [[ ! -x "${BINARY_PATH}" ]]; then
+    print_message "ERROR" "Binário ${BINARY_PATH} não encontrado ou sem permissão de execução."
+    return 1
+  fi
+
+  mkdir -p "$(dirname -- "${DNS_KEY_FILE}")" "$(dirname -- "${DNS_PUB_FILE}")"
+
+  if [[ "${force_regen}" == "true" || ! -f "${DNS_KEY_FILE}" ]]; then
+    if ! "${BINARY_PATH}" --dns-gen-key --dns-privkey-file "${DNS_KEY_FILE}" --dns-pubkey-file "${DNS_PUB_FILE}" >/dev/null; then
+      print_message "ERROR" "Não foi possível gerar o par de chaves SlowDNS."
+      return 1
+    fi
+    chmod 0600 "${DNS_KEY_FILE}"
+    chmod 0644 "${DNS_PUB_FILE}"
+    return 0
+  fi
+
+  if [[ ! -f "${DNS_PUB_FILE}" ]]; then
+    local pubkey
+    pubkey=$("${BINARY_PATH}" --dns-pubkey --dns-privkey-file "${DNS_KEY_FILE}" 2>/dev/null || true)
+    if [[ -z "${pubkey}" ]]; then
+      print_message "ERROR" "Não foi possível derivar a chave pública SlowDNS."
+      return 1
+    fi
+    printf '%s\n' "${pubkey}" > "${DNS_PUB_FILE}"
+    chmod 0644 "${DNS_PUB_FILE}"
+  fi
+  chmod 0600 "${DNS_KEY_FILE}" 2>/dev/null || true
+  return 0
+}
+
+open_slowdns_firewall() {
+  local port="$1"
+  local redirect="$2"
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
+    ufw allow "${port}/udp" >/dev/null 2>&1 || true
+    if [[ "${redirect}" == "true" && "${port}" != "53" ]]; then
+      ufw allow 53/udp >/dev/null 2>&1 || true
+    fi
+  fi
+
+  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+    firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1 || true
+    if [[ "${redirect}" == "true" && "${port}" != "53" ]]; then
+      firewall-cmd --permanent --add-port=53/udp >/dev/null 2>&1 || true
+    fi
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+}
+
+detect_public_ipv4() {
+  local ip
+  ip=$(curl -fsSL --connect-timeout 2 --max-time 4 "https://ipv4.icanhazip.com/" 2>/dev/null | tr -d '[:space:]' || true)
+  if [[ -n "${ip}" ]]; then
+    printf '%s' "${ip}"
+    return
+  fi
+  printf '%s' "<IP_DA_VPS>"
+}
+
+print_slowdns_guide() {
+  local domain ns port redirect pubkey ip
+  domain=$(get_config_value "dns.domain")
+  ns=$(get_config_value "dns.ns")
+  port=$(get_dns_listen_port 5300)
+  redirect=$(get_dns_redirect_enabled)
+  pubkey=$(get_dns_pubkey)
+  ip=$(detect_public_ipv4)
+
+  if [[ -z "${ns}" ]]; then
+    ns="${domain}"
+  fi
+
+  echo ""
+  print_message "INFO" "Dados do SlowDNS:"
+  echo "  Domínio:     ${domain:-Não definido}"
+  echo "  NS:          ${ns:-Não definido}"
+  echo "  Porta UDP:   ${port}"
+  if [[ "${redirect}" == "true" && "${port}" != "53" ]]; then
+    echo "  Redirect:    Ativo (UDP 53 -> ${port})"
+  else
+    echo "  Redirect:    Desativado"
+  fi
+  if command -v iptables >/dev/null 2>&1; then
+    local active_rule
+    active_rule=$(iptables -t nat -S PREROUTING 2>/dev/null | grep -F -- "${DNS_COMMENT_TAG}" || true)
+    if [[ -n "${active_rule}" ]]; then
+      echo "  iptables:    ${active_rule}"
+    else
+      echo "  iptables:    Inativo"
+    fi
+  else
+    echo "  iptables:    Não disponível"
+  fi
+  echo "  Public Key:  ${pubkey:-Não gerada}"
+  echo ""
+  print_message "INFO" "Registros DNS (Cloudflare: Proxy DESLIGADO / nuvem cinza):"
+  echo "  Tipo A  | Nome: ${ns:-ns.seu-dominio.com} -> Valor: ${ip} | TTL: Auto | Proxy: DNS only"
+  echo "  Tipo NS | Nome: ${domain:-t.seu-dominio.com} -> Valor: ${ns:-ns.seu-dominio.com} | TTL: Auto | Proxy: DNS only"
+  echo ""
+}
+
+parse_yes_no() {
+  local raw="$1"
+  local default_bool="$2"
+  local normalized
+  normalized=$(trim_input "${raw}")
+  if [[ -z "${normalized}" ]]; then
+    echo "${default_bool}"
+    return
+  fi
+  if [[ "${normalized,,}" =~ ^(s|sim|y|yes|true|1)$ ]]; then
+    echo "true"
+    return
+  fi
+  echo "false"
+}
+
+configure_slowdns_flow() {
+  clear_screen
+  draw_header "CONFIGURAR / ATIVAR SLOWDNS"
+  draw_footer
+  echo ""
+
+  local cur_domain cur_ns cur_port cur_mtu cur_ssh_port cur_ssh_only cur_redirect
+  cur_domain=$(get_config_value "dns.domain")
+  cur_ns=$(get_config_value "dns.ns")
+  cur_port=$(get_dns_listen_port 5300)
+  cur_mtu=$(get_config_value "dns.mtu")
+  cur_mtu="${cur_mtu:-4096}"
+  cur_ssh_port=$(get_config_value "dns.ssh_port")
+  cur_ssh_port="${cur_ssh_port:-22}"
+  cur_ssh_only=$(get_dns_ssh_only)
+  cur_redirect=$(get_dns_redirect_enabled)
+
+  local domain ns port redirect mtu ssh_port ssh_only
+  while true; do
+    domain=$(read_input "Domínio SlowDNS (ex.: t.exemplo.com)" "${cur_domain}" "${cur_domain}")
+    [[ "${domain}" == "${INPUT_EOF}" ]] && return 0
+    domain=$(trim_input "${domain}")
+    domain="${domain%.}"
+    if [[ -n "${domain}" ]]; then
+      break
+    fi
+    print_message "ERROR" "O domínio SlowDNS é obrigatório."
+  done
+
+  local ns_default="${cur_ns:-${domain}}"
+  ns=$(read_input "Hostname NS" "${ns_default}" "${ns_default}")
+  [[ "${ns}" == "${INPUT_EOF}" ]] && return 0
+  ns=$(trim_input "${ns}")
+  ns="${ns%.}"
+  ns="${ns:-${domain}}"
+
+  while true; do
+    port=$(read_input "Porta UDP de escuta (1-65535)" "${cur_port}" "${cur_port}")
+    [[ "${port}" == "${INPUT_EOF}" ]] && return 0
+    port=$(trim_input "${port}")
+    if valid_port "${port}"; then
+      port=$((10#${port}))
+      break
+    fi
+    print_message "ERROR" "Porta inválida. Digite um número entre 1 e 65535."
+  done
+
+  redirect="false"
+  if (( port != 53 )); then
+    local redir_default_bool="${cur_redirect:-true}"
+    local redir_label="S"
+    if [[ "${redir_default_bool}" != "true" ]]; then
+      redir_label="N"
+    fi
+    local redir_input
+    redir_input=$(read_input "Redirecionar UDP 53 -> ${port} via iptables? (s/n)" "${redir_label}" "${redir_label}")
+    [[ "${redir_input}" == "${INPUT_EOF}" ]] && return 0
+    redirect=$(parse_yes_no "${redir_input}" "${redir_default_bool}")
+  fi
+
+  while true; do
+    mtu=$(read_input "MTU máximo UDP" "${cur_mtu}" "${cur_mtu}")
+    [[ "${mtu}" == "${INPUT_EOF}" ]] && return 0
+    mtu=$(trim_input "${mtu}")
+    if valid_positive_integer "${mtu}"; then
+      mtu=$((10#${mtu}))
+      break
+    fi
+    print_message "ERROR" "MTU inválido. Digite um número inteiro positivo."
+  done
+
+  while true; do
+    ssh_port=$(read_input "Porta SSH local" "${cur_ssh_port}" "${cur_ssh_port}")
+    [[ "${ssh_port}" == "${INPUT_EOF}" ]] && return 0
+    ssh_port=$(trim_input "${ssh_port}")
+    if valid_port "${ssh_port}"; then
+      ssh_port=$((10#${ssh_port}))
+      break
+    fi
+    print_message "ERROR" "Porta SSH inválida. Digite um número entre 1 e 65535."
+  done
+
+  local ssh_only_label="S"
+  if [[ "${cur_ssh_only}" != "true" ]]; then
+    ssh_only_label="N"
+  fi
+  local ssh_only_input
+  ssh_only_input=$(read_input "Permitir somente SSH no SlowDNS? (s/n)" "${ssh_only_label}" "${ssh_only_label}")
+  [[ "${ssh_only_input}" == "${INPUT_EOF}" ]] && return 0
+  ssh_only=$(parse_yes_no "${ssh_only_input}" "${cur_ssh_only}")
+
+  if ! ensure_dns_keypair false; then
+    wait_for_enter
+    return 1
+  fi
+
+  if ! update_config \
+    --arg listen ":${port}" \
+    --arg domain "${domain}" \
+    --arg ns "${ns}" \
+    --arg privkey_file "${DNS_KEY_FILE}" \
+    --arg pubkey_file "${DNS_PUB_FILE}" \
+    --argjson mtu "${mtu}" \
+    --argjson ssh_port "${ssh_port}" \
+    --argjson ssh_only "${ssh_only}" \
+    --argjson nat_redirect "${redirect}" \
+    '.dns = {
+      enabled: true,
+      listen: $listen,
+      domain: $domain,
+      ns: $ns,
+      privkey_file: $privkey_file,
+      pubkey_file: $pubkey_file,
+      mtu: $mtu,
+      ssh_port: $ssh_port,
+      ssh_only: $ssh_only,
+      nat_redirect: $nat_redirect
+    }'; then
+    wait_for_enter
+    return 1
+  fi
+
+  sync_dns_runtime_helpers
+  open_slowdns_firewall "${port}" "${redirect}"
+  "${DNS_IPTABLES_SCRIPT}" sync >/dev/null 2>&1 || true
+  restart_service || true
+
+  print_message "SUCCESS" "SlowDNS configurado e ativado!"
+  print_slowdns_guide
+  wait_for_enter
+}
+
+show_slowdns_info_flow() {
+  clear_screen
+  draw_header "CHAVE PÚBLICA E GUIA DNS"
+  draw_footer
+  print_slowdns_guide
+  wait_for_enter
+}
+
+regenerate_slowdns_key_flow() {
+  clear_screen
+  draw_header "REGENERAR CHAVE SLOWDNS" "Atenção: Invalida a chave atual"
+  draw_box_line "${COLORS[WARN]}Clientes precisarão da nova Public Key.${COLORS[RESET]}"
+  draw_footer
+  echo ""
+
+  local confirm
+  confirm=$(read_input "Confirmar regeneração da chave? (s/n)")
+  if [[ "${confirm}" == "${INPUT_EOF}" || ! "${confirm,,}" =~ ^(s|sim|y|yes)$ ]]; then
+    return 0
+  fi
+
+  if ! ensure_dns_keypair true; then
+    wait_for_enter
+    return 1
+  fi
+
+  if [[ "$(get_dns_enabled)" == "true" ]]; then
+    restart_service || true
+  fi
+
+  print_message "SUCCESS" "Nova chave SlowDNS gerada com sucesso!"
+  print_slowdns_guide
+  wait_for_enter
+}
+
+disable_slowdns_flow() {
+  if ! update_config '.dns = ((.dns // {}) + {enabled: false})'; then
+    sleep 1.5
+    return 1
+  fi
+
+  sync_dns_runtime_helpers
+  if [[ -x "${DNS_IPTABLES_SCRIPT}" ]]; then
+    "${DNS_IPTABLES_SCRIPT}" clear >/dev/null 2>&1 || true
+  fi
+  restart_service || true
+  print_message "SUCCESS" "SlowDNS desativado e redirecionamento iptables removido."
+  sleep 1.5
+}
+
+menu_slowdns() {
+  while true; do
+    clear_screen
+    local dns_summary dns_pubkey
+    dns_summary=$(get_dns_summary)
+    dns_pubkey=$(get_dns_pubkey)
+
+    draw_header "GERENCIAR SLOWDNS"
+    draw_box_line "Status:    ${dns_summary}"
+    if [[ -n "${dns_pubkey}" ]]; then
+      draw_box_line "DNS Key:   ${COLORS[INFO]}$(format_short_pubkey "${dns_pubkey}")${COLORS[RESET]}"
+    fi
+    draw_separator
+    draw_menu_option "01" "ATIVAR / CONFIGURAR SLOWDNS"
+    draw_menu_option "02" "VER CHAVE PÚBLICA E GUIA DNS"
+    draw_menu_option "03" "REGENERAR CHAVE SLOWDNS"
+    draw_menu_option "04" "DESATIVAR SLOWDNS"
+    draw_menu_option "00" "VOLTAR"
+    draw_footer
+    echo ""
+
+    local choice
+    choice=$(normalize_choice "$(read_input "Escolha uma opção")")
+    case "${choice}" in
+      1) configure_slowdns_flow || true ;;
+      2) show_slowdns_info_flow || true ;;
+      3) regenerate_slowdns_key_flow || true ;;
+      4) disable_slowdns_flow || true ;;
+      0) break ;;
+      *) print_message "ERROR" "Opção inválida."; sleep 1 ;;
+    esac
+  done
+}
+
 menu_stats() {
   while true; do
     clear_screen
@@ -969,6 +1524,7 @@ update_server() {
   fi
 
   unlink "${installer}"
+  sync_dns_runtime_helpers || true
   LATEST_VERSION=""
   UPDATE_AVAILABLE=false
   print_message "SUCCESS" "Atualização concluída!"
@@ -991,6 +1547,9 @@ uninstall_server() {
 
   systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
   systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
+  if [[ -x "${DNS_IPTABLES_SCRIPT}" ]]; then
+    "${DNS_IPTABLES_SCRIPT}" clear 2>/dev/null || true
+  fi
   rm -f "/etc/systemd/system/${SERVICE_NAME}"
   rm -f "${PAM_SERVICE_FILE}"
   systemctl daemon-reload 2>/dev/null || true
@@ -1007,6 +1566,7 @@ main_menu() {
     print_message "WARN" "Entrada encerrada pelo usuário."
     return 0
   fi
+  sync_dns_runtime_helpers || true
   check_for_available_update
 
   while true; do
@@ -1025,6 +1585,7 @@ main_menu() {
       6) update_server ;;
       7) uninstall_server ;;
       8) menu_stats ;;
+      9) menu_slowdns ;;
       0)
         print_message "EXIT" "Saindo. Até logo!"
         exit 0
