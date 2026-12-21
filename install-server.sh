@@ -17,6 +17,7 @@ INSTALL_DIR="/usr/local/bin"
 CONFIG_DIR="/etc/proto-server"
 CONFIG_FILE="${CONFIG_DIR}/config.json"
 STATS_FILE="${CONFIG_DIR}/stats.json"
+DNS_IPTABLES_SCRIPT="${CONFIG_DIR}/dns-iptables.sh"
 SERVICE_FILE="/etc/systemd/system/proto-server.service"
 PAM_SERVICE_FILE="/etc/pam.d/proto-server"
 LEGACY_SERVICES=("proto-server.service" "dtproto.service" "proxydt.service" "proxy-443.service" "proxy-80.service")
@@ -64,19 +65,23 @@ ensure_dependencies() {
   print_message "INFO" "Instalando dependências do sistema e PAM..."
   if command -v apt-get >/dev/null 2>&1; then
     apt-get update -qq
-    apt-get install -y -qq curl jq libpam0g libpam-modules >/dev/null
+    apt-get install -y -qq curl jq iptables libpam0g libpam-modules >/dev/null
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y -q curl jq pam >/dev/null
+    dnf install -y -q curl jq iptables pam >/dev/null
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y -q curl jq pam >/dev/null
+    yum install -y -q curl jq iptables pam >/dev/null
   else
-    print_message "ERROR" "Distribuição não suportada. É necessário instalar jq e Linux-PAM."
+    print_message "ERROR" "Distribuição não suportada. É necessário instalar jq, iptables e Linux-PAM."
     exit 1
   fi
 
   if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
     print_message "ERROR" "Não foi possível instalar curl e jq."
     exit 1
+  fi
+
+  if ! command -v iptables >/dev/null 2>&1; then
+    print_message "WARN" "iptables não encontrado. O redirecionamento UDP 53 para SlowDNS não será automático."
   fi
 
   if ! ldconfig -p 2>/dev/null | grep 'libpam\.so\.0' >/dev/null; then
@@ -230,6 +235,71 @@ EOF
   print_message "SUCCESS" "Serviço PAM proto-server configurado."
 }
 
+install_dns_iptables_script() {
+  mkdir -p "${CONFIG_DIR}"
+  cat <<'EOF' > "${DNS_IPTABLES_SCRIPT}"
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+CONFIG_FILE="${CONFIG_FILE:-/etc/proto-server/config.json}"
+COMMENT_TAG="dtunnel-slowdns"
+
+clear_rules_with() {
+  local bin="$1"
+  command -v "${bin}" >/dev/null 2>&1 || return 0
+  local numbers
+  numbers=$("${bin}" -t nat -L PREROUTING --line-numbers -n 2>/dev/null | awk -v tag="${COMMENT_TAG}" 'index($0, tag) > 0 { print $1 }' | sort -rn || true)
+  local num
+  while IFS= read -r num; do
+    [[ -n "${num}" ]] || continue
+    "${bin}" -t nat -D PREROUTING "${num}" 2>/dev/null || true
+  done <<< "${numbers}"
+}
+
+clear_rules() {
+  clear_rules_with iptables
+  clear_rules_with ip6tables
+}
+
+sync_rules() {
+  clear_rules
+  [[ -f "${CONFIG_FILE}" ]] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  command -v iptables >/dev/null 2>&1 || return 0
+
+  local enabled redirect raw_port port
+  enabled=$(jq -r '.dns.enabled // false' "${CONFIG_FILE}" 2>/dev/null || echo "false")
+  [[ "${enabled}" == "true" ]] || return 0
+
+  redirect=$(jq -r 'if .dns.nat_redirect == null then true else .dns.nat_redirect end' "${CONFIG_FILE}" 2>/dev/null || echo "true")
+  [[ "${redirect}" == "true" ]] || return 0
+
+  raw_port=$(jq -r '.dns.listen // ":53" | tostring | split(":") | last' "${CONFIG_FILE}" 2>/dev/null || echo "53")
+  [[ "${raw_port}" =~ ^[0-9]+$ ]] || return 0
+  (( ${#raw_port} <= 5 )) || return 0
+  port=$((10#${raw_port}))
+  (( port >= 1 && port <= 65535 && port != 53 )) || return 0
+
+  iptables -t nat -A PREROUTING -p udp --dport 53 -m comment --comment "${COMMENT_TAG}" -j REDIRECT --to-ports "${port}"
+
+  if command -v ip6tables >/dev/null 2>&1 && ip6tables -t nat -L PREROUTING >/dev/null 2>&1; then
+    ip6tables -t nat -A PREROUTING -p udp --dport 53 -m comment --comment "${COMMENT_TAG}" -j REDIRECT --to-ports "${port}" 2>/dev/null || true
+  fi
+}
+
+case "${1:-}" in
+  sync) sync_rules ;;
+  clear) clear_rules ;;
+  *)
+    echo "Usage: $0 {sync|clear}" >&2
+    exit 1
+    ;;
+esac
+EOF
+  chmod 0755 "${DNS_IPTABLES_SCRIPT}"
+}
+
 install_systemd_service() {
   print_message "INFO" "Instalando serviço systemd em ${SERVICE_FILE}..."
   cat <<EOF > "${SERVICE_FILE}"
@@ -239,7 +309,9 @@ After=network.target
 
 [Service]
 Type=simple
+ExecStartPre=${DNS_IPTABLES_SCRIPT} sync
 ExecStart=${INSTALL_DIR}/proto-server --config ${CONFIG_FILE}
+ExecStopPost=${DNS_IPTABLES_SCRIPT} clear
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65535
@@ -307,6 +379,7 @@ install_binary() {
   local candidate=$1
   cleanup_legacy_installations
   install -m 0755 "${candidate}" "${INSTALL_DIR}/proto-server"
+  install_dns_iptables_script
   install_systemd_service
   if systemctl start proto-server.service; then
     systemctl enable proto-server.service >/dev/null 2>&1 || true
